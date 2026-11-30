@@ -8,8 +8,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import Overseer
 import offloader
-import telemetry_db
-
+from subsystems import telemetry_db
 
 class TestTelemetryDB(unittest.TestCase):
 

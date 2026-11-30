@@ -31,10 +31,13 @@ load_dotenv()
 # 1. CONFIGURATION: DRIVE PATHS, WHITELISTS & TIMERS
 # ==============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(BASE_DIR, "offloader_state.json")
-HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
-LMS_LOCK_FILE = os.path.join(BASE_DIR, "lms_cli.lock")
-LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
+RUNTIME_DIR = os.path.join(BASE_DIR, "runtime")
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+
+STATE_FILE = os.path.join(RUNTIME_DIR, "offloader_state.json")
+HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "daemon_heartbeats.json")
+LMS_LOCK_FILE = os.path.join(RUNTIME_DIR, "lms_cli.lock")
+LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
 
 GAMES_CONFIG_PATH = os.path.join(BASE_DIR, "games_config.json")
 GAMES_EXAMPLE_PATH = os.path.join(BASE_DIR, "games_config.example.json")

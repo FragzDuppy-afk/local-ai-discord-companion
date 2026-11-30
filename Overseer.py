@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 import psutil
 from subsystems import hardware
 from subsystems import lifecycle
-import telemetry_db
+from subsystems import telemetry_db
 
 load_dotenv()
 
@@ -29,11 +29,14 @@ except ImportError:
 DISCORD_WEBHOOK_URL = os.getenv("OVERSEER_WEBHOOK_URL", "")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OFFLOADER_STATE_FILE = os.path.join(BASE_DIR, "offloader_state.json")
-LMS_LOCK_FILE = os.path.join(BASE_DIR, "lms_cli.lock")
-LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
-HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
-HEALTH_BRIDGE_FILE = os.path.join(BASE_DIR, "system_health.json")
+RUNTIME_DIR = os.path.join(BASE_DIR, "runtime")
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+
+OFFLOADER_STATE_FILE = os.path.join(RUNTIME_DIR, "offloader_state.json")
+LMS_LOCK_FILE = os.path.join(RUNTIME_DIR, "lms_cli.lock")
+LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
+HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "daemon_heartbeats.json")
+HEALTH_BRIDGE_FILE = os.path.join(RUNTIME_DIR, "system_health.json")
 DRIFT_RESET_DELTA_PERCENT = float(os.getenv("OVERSEER_DRIFT_RESET_DELTA", "12.0"))
 
 

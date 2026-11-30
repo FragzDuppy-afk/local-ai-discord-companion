@@ -4,8 +4,10 @@ import os
 import sqlite3
 import time
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.getenv("TELEMETRY_DB_PATH", os.path.join(BASE_DIR, "telemetry.db"))
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RUNTIME_DIR = os.path.join(BASE_DIR, "runtime")
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+DB_PATH = os.getenv("TELEMETRY_DB_PATH", os.path.join(RUNTIME_DIR, "telemetry.db"))
 RETENTION_DAYS = float(os.getenv("TELEMETRY_RETENTION_DAYS", "7"))
 
 

@@ -43,11 +43,30 @@ sys.excepthook = _log_unhandled_exception
 # 1. CONFIGURATION, PATHS & PRESET LOADER
 # ==============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OFFLOADER_STATE_FILE = os.path.join(BASE_DIR, "offloader_state.json")
-LMS_LOCK_FILE = os.path.join(BASE_DIR, "lms_cli.lock")
-LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
-HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
-HEALTH_BRIDGE_FILE = os.path.join(BASE_DIR, "system_health.json")
+RUNTIME_DIR = os.path.join(BASE_DIR, "runtime")
+os.makedirs(RUNTIME_DIR, exist_ok=True)
+
+# ==============================================================================
+# RUNTIME DIAGNOSTIC LOG (FOR OVERSEER UNIT 02 SELF-AUDIT)
+# ==============================================================================
+logging.basicConfig(
+    filename=os.path.join(RUNTIME_DIR, "bot_runtime.log"),
+    level=logging.WARNING,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+def _log_unhandled_exception(exc_type, exc_value, exc_traceback):
+    """Captures uncaught exceptions before pythonw.exe exits silently."""
+    if not issubclass(exc_type, KeyboardInterrupt):
+        logging.critical("Unhandled Exception:", exc_info=(exc_type, exc_value, exc_traceback))
+
+sys.excepthook = _log_unhandled_exception
+
+OFFLOADER_STATE_FILE = os.path.join(RUNTIME_DIR, "offloader_state.json")
+LMS_LOCK_FILE = os.path.join(RUNTIME_DIR, "lms_cli.lock")
+LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
+HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "daemon_heartbeats.json")
+HEALTH_BRIDGE_FILE = os.path.join(RUNTIME_DIR, "system_health.json")
 SOUNDS_FOLDER = os.path.join(BASE_DIR, "Sounds")
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -79,8 +98,7 @@ UPS_NAME = os.getenv("UPS_NAME", "ups").strip()
 UPS_HOST = os.getenv("UPS_HOST", "127.0.0.1").strip()
 UPS_PORT = int(os.getenv("UPS_PORT", "3493"))
 UPS_MIN_BATTERY_PCT = int(os.getenv("UPS_MIN_BATTERY_PCT", "25"))
-MOCK_UPS_FILE = os.path.join(BASE_DIR, "mock_ups.json")
-
+MOCK_UPS_FILE = os.path.join(RUNTIME_DIR, "mock_ups.json")
 
 # Optional free cloud fallback (strictly opt-in via GEMINI_API_KEY)
 cloud_fallback = submind.CloudFallbackClient(

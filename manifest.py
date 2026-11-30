@@ -190,10 +190,11 @@ def is_process_running(exe_name: str) -> bool:
 # ==============================================================================
 # 4B. AMBER BLACK-BOX DIAGNOSTICS & HEARTBEAT AUTO-HEALER
 # ==============================================================================
-HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
-HEALTH_BRIDGE_FILE = os.path.join(BASE_DIR, "system_health.json")
-BLACKBOX_LOG = os.path.join(BASE_DIR, "amber_blackbox.log")
-BOT_RUNTIME_LOG = os.path.join(BASE_DIR, "bot_runtime.log")
+LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
+HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "daemon_heartbeats.json")
+HEALTH_BRIDGE_FILE = os.path.join(RUNTIME_DIR, "system_health.json")
+BLACKBOX_LOG = os.path.join(RUNTIME_DIR, "amber_blackbox.log")
+BOT_RUNTIME_LOG = os.path.join(RUNTIME_DIR, "bot_runtime.log")
 
 HEARTBEAT_STALE_SEC = float(os.getenv("AMBER_HEARTBEAT_STALE_SEC", "50.0"))
 MAX_RESTARTS_PER_HOUR = int(os.getenv("AMBER_MAX_RESTARTS_PER_HOUR", "3"))
@@ -321,6 +322,8 @@ def run_manifest() -> None:
         send_startup_ping(initial_blueprints)
 
         active_sessions = {}
+        restart_history: dict[str, list[float]] = {k: [] for k in MANAGED_DAEMONS}
+        last_shed_level = 0
 
         while True:
             locked, lock_reason = lifecycle.is_lockout_active(LOCKOUT_FILE)

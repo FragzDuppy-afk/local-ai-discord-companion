@@ -7,7 +7,7 @@ import os
 import subprocess
 import time
 import psutil
-import telemetry_db
+from subsystems import telemetry_db
 
 # Gracefully handle systems without NVIDIA drivers/libraries
 try:

@@ -9,16 +9,7 @@ blueprints/*_local.json
 # ==============================================================================
 # Runtime State, Locks & Logs
 # ==============================================================================
-offloader_state.json
-daemon_heartbeats.json
-system_health.json
-lms_cli.lock
-lockout.flag
-mock_ups.json
-*.log
-*.db
-*.db-wal
-*.db-shm
+runtime/
 
 # ==============================================================================
 # Local Backups & Sandbox Test Artifacts

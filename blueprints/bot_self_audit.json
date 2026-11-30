@@ -6,7 +6,7 @@
   },
   "telemetry": {
     "log_paths": [
-      "bot_runtime.log"
+      "runtime/bot_runtime.log"
     ],
     "error_patterns": [
       "Traceback (most recent call last):",
