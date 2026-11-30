@@ -1,12 +1,17 @@
-# Secrets & Local Config
+# ==============================================================================
+# Secrets, Local Configs & Private Presets
+# ==============================================================================
 .env
 games_config.json
-
-# Private Character Presets (keeps static.json local while allowing default.json)
 presets/static.json
+blueprints/*_local.json
 
-# Runtime State & Logs
+# ==============================================================================
+# Runtime State, Locks & Logs
+# ==============================================================================
 offloader_state.json
+daemon_heartbeats.json
+system_health.json
 lms_cli.lock
 lockout.flag
 mock_ups.json
@@ -15,13 +20,23 @@ mock_ups.json
 *.db-wal
 *.db-shm
 
+# ==============================================================================
+# Local Backups & Sandbox Test Artifacts
+# ==============================================================================
+_snapshots/
+test_log.txt
+
+# ==============================================================================
 # Python, Testing & Virtual Environments
+# ==============================================================================
 __pycache__/
 .pytest_cache/
 *.py[cod]
 venv/
 .venv/
 
-# Linux toggle runtime state & logs
+# ==============================================================================
+# Linux Toggle Runtime State & Logs
+# ==============================================================================
 .pids/
 logs/

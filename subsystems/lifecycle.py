@@ -262,3 +262,71 @@ def execute_goodnight_protocol(
 
     except Exception as e:
         return False, f"⚠️ **Goodnight Shutdown Failed:** Could not invoke OS shutdown ({e})."
+
+
+# ==============================================================================
+# 5. DAEMON HEARTBEATS, HEALTH BRIDGE & BLACK-BOX SNAPSHOTS
+# ==============================================================================
+def write_daemon_heartbeat(
+    heartbeat_file: str,
+    daemon_name: str,
+    status: str = "healthy",
+    extra: dict | None = None,
+) -> None:
+    """Atomically updates a daemon's live heartbeat timestamp and PID."""
+    payload = {}
+    if os.path.exists(heartbeat_file):
+        try:
+            with open(heartbeat_file, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+
+    entry = {
+        "pid": os.getpid(),
+        "heartbeat_ts": time.time(),
+        "status": status,
+    }
+    if extra:
+        entry.update(extra)
+
+    payload[daemon_name] = entry
+    tmp_file = f"{heartbeat_file}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_file, heartbeat_file)
+    except OSError:
+        try:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+        except OSError:
+            pass
+
+
+def read_json_safe(file_path: str, default: dict | None = None) -> dict:
+    """Reads a shared JSON state file safely without crashing on concurrent writes."""
+    fallback = dict(default) if default is not None else {}
+    if not os.path.exists(file_path):
+        return fallback
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else fallback
+    except (OSError, json.JSONDecodeError):
+        return fallback
+
+
+def write_json_atomic(file_path: str, payload: dict) -> None:
+    """Atomically writes a shared JSON bridge file."""
+    tmp_file = f"{file_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_file, file_path)
+    except OSError:
+        try:
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+        except OSError:
+            pass

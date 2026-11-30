@@ -1,0 +1,32 @@
+{
+  "blueprint_name": "Directive 01 - AI Bot Self-Audit",
+  "enabled": true,
+  "target": {
+    "process_name": "pythonw.exe"
+  },
+  "telemetry": {
+    "log_paths": [
+      "bot_runtime.log"
+    ],
+    "error_patterns": [
+      "Traceback (most recent call last):",
+      "Unhandled Exception",
+      "CRITICAL",
+      "ERROR",
+      "WARNING",
+      "Exception"
+    ],
+    "ignore_patterns": [
+      "Heartbeat"
+    ]
+  },
+  "translator": {
+    "enabled": true,
+    "cooldown_seconds": 60
+  },
+  "discord": {
+    "webhook_url": "",
+    "wake_message": "[MANIFEST] Blueprint active: {game}. Auditing primary runtime conduits.",
+    "sleep_message": "[MANIFEST] Conduit severed: {game}. Runtime audit suspended."
+  }
+}

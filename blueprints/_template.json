@@ -1,0 +1,30 @@
+{
+  "blueprint_name": "Directive 00 - Sandbox Test",
+  "enabled": false,
+  "target": {
+    "process_name": "notepad.exe"
+  },
+  "telemetry": {
+    "log_paths": [
+      "test_log.txt"
+    ],
+    "error_patterns": [
+      "Exception",
+      "NullReferenceException",
+      "Error:",
+      "FATAL"
+    ],
+    "ignore_patterns": [
+      "Warning: harmless engine spam"
+    ]
+  },
+  "translator": {
+    "enabled": false,
+    "cooldown_seconds": 60
+  },
+  "discord": {
+    "webhook_url": "PASTE_YOUR_DISCORD_WEBHOOK_HERE",
+    "wake_message": "[MANIFEST] Blueprint active: {game}. Syncing telemetry conduits.",
+    "sleep_message": "[MANIFEST] Conduit severed: {game}. Returning to standby."
+  }
+}

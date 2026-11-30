@@ -32,6 +32,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OFFLOADER_STATE_FILE = os.path.join(BASE_DIR, "offloader_state.json")
 LMS_LOCK_FILE = os.path.join(BASE_DIR, "lms_cli.lock")
 LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
+HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
+HEALTH_BRIDGE_FILE = os.path.join(BASE_DIR, "system_health.json")
+DRIFT_RESET_DELTA_PERCENT = float(os.getenv("OVERSEER_DRIFT_RESET_DELTA", "12.0"))
+
 
 VRAM_THRESHOLD_PERCENT = float(os.getenv("OVERSEER_VRAM_THRESHOLD", "85.0"))
 RAM_THRESHOLD_PERCENT = float(os.getenv("OVERSEER_RAM_THRESHOLD", "85.0"))
@@ -340,7 +344,7 @@ def _post_embed_to_discord(
       "title": title,
       "description": description,
       "color": color,
-      "footer": {"text": f"Overseer Unit 01 // {timestamp}"},
+      "footer": {"text": f"Overseer Unit 01 // Violet Directive // {timestamp}"},
   }
   if fields:
     embed["fields"] = fields
@@ -446,7 +450,7 @@ def send_startup_ping(gpu_handle) -> None:
   ]
 
   send_discord_embed(
-      title="[OVERSEER UNIT 01 // SUB-PROCESS ONLINE]",
+      title="[OVERSEER UNIT 01 // SUB-PROCESS ONLINE — VIOLET DIRECTIVE]",
       description=(
           "Automated hardware telemetry & surge relay (`pynvml` / `psutil` / `sqlite3`). "
           "Logging rolling baselines and watching VRAM/RAM capacity."
@@ -503,6 +507,8 @@ def main():
     last_sample_log = 0.0
     last_prune_time = time.time()
     ram_alert_active = False
+    ram_drift_active = False
+    vram_drift_active = False
     vram_alert_active = False
     ram_drift_start = 0.0
     vram_drift_start = 0.0
@@ -519,6 +525,28 @@ def main():
       ram_percent = psutil.virtual_memory().percent
       used_vram, total_vram, vram_percent = get_gpu_vram_stats(gpu_handle)
       offloader_state = get_offloader_state()
+
+      # 0. Publish live heartbeat & system_health.json bridge for Amber & AI_Bot
+      lifecycle.write_daemon_heartbeat(HEARTBEAT_FILE, "overseer.py", status="monitoring")
+
+      # 0 = Normal, 1 = Trim Features (RAM >= 85% or VRAM >= 80%), 2 = Critical Surge (RAM >= 92%)
+      shed_level = 0
+      if ram_percent >= 92.0:
+        shed_level = 2
+      elif ram_percent >= RAM_THRESHOLD_PERCENT or vram_percent >= 80.0:
+        shed_level = 1
+
+      lifecycle.write_json_atomic(
+          HEALTH_BRIDGE_FILE,
+          {
+              "timestamp": now,
+              "ram_percent": round(ram_percent, 1),
+              "vram_percent": round(vram_percent, 1),
+              "vram_used_mb": round(used_vram, 0),
+              "shed_level": shed_level,
+              "top_ram": get_top_ram_processes(3),
+          },
+      )
 
       # 1. Log telemetry sample to SQLite every SAMPLE_LOG_INTERVAL_SEC (default 10s)
       if now - last_sample_log >= SAMPLE_LOG_INTERVAL_SEC:
@@ -670,17 +698,21 @@ def main():
           )
           vram_alert_active = False
 
-      # 5. Guarded Early Baseline-Drift Check (Muted while gaming/offloaded)
+      # 5. Guarded Early Baseline-Drift Check (Muted while gaming/offloaded + Hysteresis)
       if not offloader_state["vram_offloaded"]:
         baseline = telemetry_db.get_rolling_baseline(24.0)
         if baseline["samples"] >= MIN_BASELINE_SAMPLES:
           ram_delta = ram_percent - baseline["avg_ram"]
           vram_delta = vram_percent - baseline["avg_vram"]
 
-          # --- Early RAM Drift ---
+          # --- Early RAM Drift (Fires once per climb; resets only when drift drops) ---
+          if ram_delta <= DRIFT_RESET_DELTA_PERCENT:
+            ram_drift_active = False
+
           if (
               ram_delta >= DRIFT_DELTA_PERCENT
               and ram_percent < RAM_THRESHOLD_PERCENT
+              and not ram_drift_active
           ):
             if ram_drift_start == 0.0:
               ram_drift_start = now
@@ -692,7 +724,8 @@ def main():
                   title="📈 [EARLY DRIFT WARNING // SYSTEM RAM]",
                   description=(
                       f"RAM jumped **+{ram_delta:.1f}%** above your 24h"
-                      " baseline while idle/active."
+                      " baseline (latched until drift drops below"
+                      f" +{DRIFT_RESET_DELTA_PERCENT:.0f}%)."
                   ),
                   color=COLOR_WARNING,
                   fields=[
@@ -712,13 +745,18 @@ def main():
                   ],
               )
               last_ram_drift_alert = now
+              ram_drift_active = True
           else:
             ram_drift_start = 0.0
 
-          # --- Early GPU VRAM Drift ---
+          # --- Early GPU VRAM Drift (Fires once per climb; resets when drift drops) ---
+          if vram_delta <= DRIFT_RESET_DELTA_PERCENT:
+            vram_drift_active = False
+
           if (
               vram_delta >= DRIFT_DELTA_PERCENT
               and vram_percent < VRAM_THRESHOLD_PERCENT
+              and not vram_drift_active
           ):
             if vram_drift_start == 0.0:
               vram_drift_start = now
@@ -730,7 +768,8 @@ def main():
                   title="📈 [EARLY DRIFT WARNING // GPU VRAM]",
                   description=(
                       f"VRAM jumped **+{vram_delta:.1f}%** above your 24h"
-                      " baseline while LLM active."
+                      " baseline (latched until drift drops below"
+                      f" +{DRIFT_RESET_DELTA_PERCENT:.0f}%)."
                   ),
                   color=COLOR_WARNING,
                   fields=[
@@ -750,12 +789,15 @@ def main():
                   ],
               )
               last_vram_drift_alert = now
+              vram_drift_active = True
           else:
             vram_drift_start = 0.0
       else:
         # Reset drift timers cleanly whenever a game is running
         ram_drift_start = 0.0
         vram_drift_start = 0.0
+        ram_drift_active = False
+        vram_drift_active = False
 
       time.sleep(POLL_INTERVAL_SEC)
 

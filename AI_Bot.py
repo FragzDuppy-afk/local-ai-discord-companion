@@ -11,12 +11,33 @@ import discord
 from discord.ext import tasks
 from dotenv import load_dotenv
 from openai import OpenAI
+import logging
 
 from subsystems import hardware
 from subsystems import lifecycle
 from subsystems import submind
 
 load_dotenv()
+
+import logging
+
+
+# ==============================================================================
+# RUNTIME DIAGNOSTIC LOG (FOR OVERSEER UNIT 02 SELF-AUDIT)
+# ==============================================================================
+logging.basicConfig(
+    filename=os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_runtime.log"),
+    level=logging.WARNING,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+def _log_unhandled_exception(exc_type, exc_value, exc_traceback):
+    """Captures uncaught exceptions before pythonw.exe exits silently."""
+    if not issubclass(exc_type, KeyboardInterrupt):
+        logging.critical("Unhandled Exception:", exc_info=(exc_type, exc_value, exc_traceback))
+
+sys.excepthook = _log_unhandled_exception
+
 
 # ==============================================================================
 # 1. CONFIGURATION, PATHS & PRESET LOADER
@@ -25,6 +46,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OFFLOADER_STATE_FILE = os.path.join(BASE_DIR, "offloader_state.json")
 LMS_LOCK_FILE = os.path.join(BASE_DIR, "lms_cli.lock")
 LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
+HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
+HEALTH_BRIDGE_FILE = os.path.join(BASE_DIR, "system_health.json")
 SOUNDS_FOLDER = os.path.join(BASE_DIR, "Sounds")
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
@@ -109,6 +132,27 @@ SYSTEM_PROMPT = (
     .replace("{TIMEZONE_LABEL}", TIMEZONE_LABEL)
 )
 
+# Dedicated one-off prompts so nighttime/startup rules never bleed into regular chat
+_raw_start = PRESET.get(
+    "cycle_start_prompt",
+    "Greet {USER_TITLE} warmly for this time of day and report the weather for {DEFAULT_LOCATION}.",
+)
+CYCLE_START_PROMPT = (
+    _raw_start.replace("{USER_TITLE}", USER_TITLE)
+    .replace("{DEFAULT_LOCATION}", DEFAULT_LOCATION)
+    .replace("{TIMEZONE_LABEL}", TIMEZONE_LABEL)
+)
+
+_raw_end = PRESET.get(
+    "cycle_end_prompt",
+    "Close out the cycle and wish {USER_TITLE} a restful night.",
+)
+CYCLE_END_PROMPT = (
+    _raw_end.replace("{USER_TITLE}", USER_TITLE)
+    .replace("{DEFAULT_LOCATION}", DEFAULT_LOCATION)
+    .replace("{TIMEZONE_LABEL}", TIMEZONE_LABEL)
+)
+
 # ==============================================================================
 # 2. CLIENT & RUNTIME STATE
 # ==============================================================================
@@ -130,6 +174,11 @@ startup_sent = False
 last_handled_milestone = ""
 last_transmit_scenario = ""
 last_fallback_fragment = ""
+
+def get_amber_shed_level() -> int:
+    """Reads system_health.json written by Overseer/Amber (0=Normal, 1=Trim, 2=Critical)."""
+    data = lifecycle.read_json_safe(HEALTH_BRIDGE_FILE, {"shed_level": 0})
+    return int(data.get("shed_level", 0))
 
 
 # ==============================================================================
@@ -219,7 +268,7 @@ def generate_hybrid_transmission() -> tuple[str, str]:
     scenario = random.choice(scenarios)
     last_transmit_scenario = scenario
 
-    if game_paused or vram["percent"] >= RELAXED_VRAM_PERCENT:
+    if game_paused or vram["percent"] >= RELAXED_VRAM_PERCENT or get_amber_shed_level() >= 1:
         cloud_fragment = cloud_fallback.query(
             system_prompt=SYSTEM_PROMPT,
             chat_history=list(chat_history),
@@ -334,7 +383,7 @@ def ask_static(
     vram_snapshot: dict | None = None,
 ) -> tuple[str, str]:
     """
-    Sends a prompt to LM Studio with dynamic VRAM context-trimming protection.
+    Sends a prompt to LM Studio with dynamic VRAM & Amber load-shedding protection.
     Returns (assistant_reply, formatted_user_entry_text) so telemetry tags are built once.
     """
     global relaxed_mode
@@ -343,7 +392,7 @@ def ask_static(
         if vram_snapshot is not None
         else hardware.get_gpu_vram_stats()
     )
-    formatted_user_text = f"{build_telemetry_tag(vram)} {user_text}"
+    formatted_user_text = f"{user_text}\n(Background telemetry — do not repeat or quote: {build_telemetry_tag(vram)})"
     tagged_user_msg = {"role": "user", "content": formatted_user_text}
 
     base_messages = (
@@ -353,11 +402,17 @@ def ask_static(
     )
     working_messages = base_messages + [tagged_user_msg]
 
-    # Dynamic Relaxed Mode: shrink history window when VRAM hits >= 80%
-    if vram["percent"] >= RELAXED_VRAM_PERCENT:
+    # Dynamic Relaxed Mode: shrink history window when VRAM >= 80% or Amber sheds load
+    shed_active = get_amber_shed_level() >= 1
+    if vram["percent"] >= RELAXED_VRAM_PERCENT or shed_active:
         if not relaxed_mode:
+            reason_lbl = (
+                "Amber Load-Shedding"
+                if shed_active
+                else f"VRAM at {vram['percent']}%"
+            )
             print(
-                f"[RELAXED MODE] VRAM at {vram['percent']}% — trimming context"
+                f"[RELAXED MODE] {reason_lbl} — trimming context"
                 " window to save memory."
             )
         relaxed_mode = True
@@ -366,7 +421,7 @@ def ask_static(
     else:
         if relaxed_mode:
             print(
-                f"[NORMAL MODE] VRAM recovered ({vram['percent']}%) — restoring full"
+                f"[NORMAL MODE] Resources recovered ({vram['percent']}% VRAM) — restoring full"
                 " context window."
             )
         relaxed_mode = False
@@ -380,6 +435,9 @@ def ask_static(
     except Exception as api_err:
         if hardware.get_gaming_offload_notice(OFFLOADER_STATE_FILE):
             raise RuntimeError("VRAM offloaded mid-request") from api_err
+        logging.warning(
+            f"LM Studio server unreachable ({api_err}) — attempting port {LM_STUDIO_PORT} recovery."
+        )
         print(
             f"[LM STUDIO RECOVERY] Server unreachable ({api_err}) — restarting port"
             f" {LM_STUDIO_PORT}..."
@@ -411,6 +469,11 @@ async def system_monitor():
     global sent_end_today, pending_cycle_end, game_paused, relaxed_mode, last_handled_milestone
     now = datetime.now()
     channel = client.get_channel(CHANNEL_ID)
+
+    # Publish AI_Bot live heartbeat for Amber Directive watchdog
+    await asyncio.to_thread(
+        lifecycle.write_daemon_heartbeat, HEARTBEAT_FILE, "ai_bot.py", "online"
+    )
 
     # Check LOTO lockout flag during runtime so !estop or UPS shutdowns halt cleanly
     locked, lock_reason = lifecycle.is_lockout_active(LOCKOUT_FILE)
@@ -497,12 +560,12 @@ async def system_monitor():
         if pending_cycle_end and channel:
             pending_cycle_end = False
             async with llm_lock:
-                snapshot = list(chat_history)
+                # Pass ONLY [chat_history[0]] so daytime history doesn't muddle the broadcast
+                # and the nighttime reply is never saved to chat_history
                 reply, _ = await asyncio.to_thread(
                     ask_static,
-                    "[SYSTEM: Cycle End triggered after game session. Deliver your"
-                    " nighttime broadcast.]",
-                    snapshot,
+                    CYCLE_END_PROMPT,
+                    [chat_history[0]],
                 )
             await channel.send(reply[:1950])
 
@@ -512,11 +575,11 @@ async def system_monitor():
             pending_cycle_end = True
         elif channel:
             async with llm_lock:
-                snapshot = list(chat_history)
+                # Stateless single-turn call isolated from chat_history
                 reply, _ = await asyncio.to_thread(
                     ask_static,
-                    "[SYSTEM: Cycle End triggered. Deliver your nighttime broadcast.]",
-                    snapshot,
+                    CYCLE_END_PROMPT,
+                    [chat_history[0]],
                 )
             await channel.send(reply[:1950])
 
@@ -524,6 +587,9 @@ async def system_monitor():
         sent_end_today = False
         pending_cycle_end = False
         sent_goodnight_today = False
+        # Hard reset short-term memory at midnight so late-night context never carries into tomorrow
+        async with llm_lock:
+            chat_history[:] = [chat_history[0]]
 
     if (
         GOODNIGHT_HOUR >= 0
@@ -568,20 +634,18 @@ async def on_ready():
             )
             current_time_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
             prompt = (
-                "[SYSTEM: Cycle Start triggered (NOT Cycle End — do NOT include"
-                " wind-down advice or trivia). "
-                f"Current local time: {current_time_str}. Live weather data for"
-                f" {DEFAULT_LOCATION}: {weather_info}\n"
-                "Greet me warmly for this exact time of day"
-                " (morning/afternoon/evening) and state the current temperature and"
-                " weather conditions.]"
+                f"{CYCLE_START_PROMPT}\n"
+                f"Current local time: {current_time_str}. "
+                f"Live weather data for {DEFAULT_LOCATION}: {weather_info}"
             )
             try:
                 async with llm_lock:
-                    snapshot = list(chat_history)
-                    reply, _ = await asyncio.to_thread(ask_static, prompt, snapshot)
+                    reply, _ = await asyncio.to_thread(
+                        ask_static, prompt, [chat_history[0]]
+                    )
                 await channel.send(reply[:1950])
             except Exception as e:
+                logging.warning(f"Cold-start greeting fallback triggered: {e}")
                 print(
                     "[COLD-START FALLBACK] LM Studio still warming up"
                     f" ({e}) — sending direct greeting."
@@ -593,6 +657,12 @@ async def on_ready():
                     f"🌤️ **Weather ({DEFAULT_LOCATION}):** {weather_info}"
                 )
                 await channel.send(fallback_msg[:1950])
+
+@client.event
+async def on_error(event, *args, **kwargs):
+    """Routes any uncaught exception inside on_message or background tasks to bot_runtime.log."""
+    logging.exception(f"Discord event error in '{event}':")
+
 
 @client.event
 async def on_message(message):
@@ -760,7 +830,7 @@ async def on_message(message):
                     return
                 raise
 
-            chat_history.append({"role": "user", "content": formatted_user_text})
+            chat_history.append({"role": "user", "content": raw_text})
             chat_history.append({"role": "assistant", "content": reply})
             if vram_snap["percent"] >= RELAXED_VRAM_PERCENT:
                 if len(chat_history) > 5:
@@ -802,6 +872,7 @@ def main() -> None:
                 print(f"\n[SHUTDOWN] AI Bot stopped cleanly by {USER_TITLE}.")
                 break
             except Exception as e:
+                logging.error(f"Discord gateway connection failed: {e}")
                 print(f"[BOOT/NET WARN] Discord connection failed ({e}). Retrying in 10s...")
                 time.sleep(10)
     finally:

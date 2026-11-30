@@ -32,6 +32,7 @@ load_dotenv()
 # ==============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "offloader_state.json")
+HEARTBEAT_FILE = os.path.join(BASE_DIR, "daemon_heartbeats.json")
 LMS_LOCK_FILE = os.path.join(BASE_DIR, "lms_cli.lock")
 LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
 
@@ -139,6 +140,11 @@ def set_offload_state(
     with open(tmp_file, "w", encoding="utf-8") as f:
       json.dump(payload, f, indent=2)
     os.replace(tmp_file, STATE_FILE)
+    lifecycle.write_daemon_heartbeat(
+        HEARTBEAT_FILE,
+        "offloader.py",
+        status="offloaded" if offloaded else "watching",
+    )
   except OSError as e:
     print(f"[Offloader] Warning: Could not update state file: {e}")
 
@@ -348,104 +354,103 @@ def main():
 
       heavy_active, trigger_source = is_heavy_game_running()
 
-    if heavy_active:
-      last_game_seen_time = now
+      if heavy_active:
+        last_game_seen_time = now
 
-      if session_start_time == 0.0:
-        session_start_time = now
-        current_milestone = ""
+        if session_start_time == 0.0:
+          session_start_time = now
+          current_milestone = ""
 
-      session_mins = int((now - session_start_time) // 60)
-      prev_milestone = current_milestone
+        session_mins = int((now - session_start_time) // 60)
+        prev_milestone = current_milestone
 
-      if SESSION_REMINDER_ENABLED:
-        if session_mins >= SESSION_ESCALATE_MINS:
-          current_milestone = "4h"
-        elif session_mins >= SESSION_REMARK_MINS and current_milestone != "4h":
-          current_milestone = "2h"
+        if SESSION_REMINDER_ENABLED:
+          if session_mins >= SESSION_ESCALATE_MINS:
+            current_milestone = "4h"
+          elif session_mins >= SESSION_REMARK_MINS and current_milestone != "4h":
+            current_milestone = "2h"
 
-      milestone_changed = current_milestone != prev_milestone
+        milestone_changed = current_milestone != prev_milestone
 
-      if not vram_offloaded:
-        print(f"[Offloader] Heavy game detected: {trigger_source}")
-        if run_lms_command(UNLOAD_CMD, "VRAM/RAM Unload"):
-          settled_pct = wait_for_vram_release()
-          settle_note = (
-              f" (VRAM at {settled_pct}%)" if settled_pct is not None else ""
-          )
-          print(f"[Offloader] Unload handoff complete{settle_note}.")
-          vram_offloaded = True
+        if not vram_offloaded:
+          print(f"[Offloader] Heavy game detected: {trigger_source}")
+          if run_lms_command(UNLOAD_CMD, "VRAM/RAM Unload"):
+            settled_pct = wait_for_vram_release()
+            settle_note = (
+                f" (VRAM at {settled_pct}%)" if settled_pct is not None else ""
+            )
+            print(f"[Offloader] Unload handoff complete{settle_note}.")
+            vram_offloaded = True
+            set_offload_state(
+                True,
+                f"Unloaded for {trigger_source}",
+                session_mins,
+                current_milestone,
+            )
+            last_state_sync = time.time()
+        elif milestone_changed or (now - last_state_sync >= 10.0):
           set_offload_state(
               True,
               f"Unloaded for {trigger_source}",
               session_mins,
               current_milestone,
           )
-          last_state_sync = time.time()
-      elif milestone_changed or (now - last_state_sync >= 10.0):
-        set_offload_state(
-            True,
-            f"Unloaded for {trigger_source}",
-            session_mins,
-            current_milestone,
-        )
-        last_state_sync = now
+          last_state_sync = now
 
-    else:
-      if session_start_time > 0.0 and (
-          now - last_game_seen_time >= SESSION_GRACE_SEC
-      ):
-        session_start_time = 0.0
-        current_milestone = ""
+      else:
+        if session_start_time > 0.0 and (
+            now - last_game_seen_time >= SESSION_GRACE_SEC
+        ):
+          session_start_time = 0.0
+          current_milestone = ""
 
-      if vram_offloaded and (now - last_game_seen_time >= RELOAD_COOLDOWN_SEC):
-        gpu_temp = get_gpu_temp_c()
-        active_mins = (
-            int((now - session_start_time) // 60)
-            if session_start_time > 0.0
-            else 0
-        )
+        if vram_offloaded and (now - last_game_seen_time >= RELOAD_COOLDOWN_SEC):
+          gpu_temp = get_gpu_temp_c()
+          active_mins = (
+              int((now - session_start_time) // 60)
+              if session_start_time > 0.0
+              else 0
+          )
 
-        if gpu_temp is not None and gpu_temp > RELOAD_MAX_GPU_TEMP_C:
+          if gpu_temp is not None and gpu_temp > RELOAD_MAX_GPU_TEMP_C:
+            set_offload_state(
+                True,
+                f"Cooling down ({gpu_temp}°C > {RELOAD_MAX_GPU_TEMP_C}°C target)",
+                active_mins,
+                current_milestone,
+            )
+            last_state_sync = now
+          else:
+            temp_note = f" (GPU at {gpu_temp}°C)" if gpu_temp is not None else ""
+            print(
+                f"[Offloader] Game closed, {RELOAD_COOLDOWN_SEC:.0f}s cooldown"
+                f" passed{temp_note}."
+            )
+            if AUTO_RELOAD_ENABLED:
+              run_lms_command(RELOAD_CMD, "VRAM/RAM Reload")
+            vram_offloaded = False
+            set_offload_state(False, "Game exited; VRAM/RAM clear", 0, "")
+            last_state_sync = now
+        elif now - last_state_sync >= 10.0:
+          if not vram_offloaded:
+            idle_reason = "Game exited; VRAM/RAM clear"
+          elif now - last_game_seen_time < RELOAD_COOLDOWN_SEC:
+            rem = max(1, int(RELOAD_COOLDOWN_SEC - (now - last_game_seen_time)))
+            idle_reason = f"Post-game cooldown ({rem}s remaining)"
+          else:
+            idle_reason = (
+                f"Cooling down ({get_gpu_temp_c()}°C > {RELOAD_MAX_GPU_TEMP_C}°C target)"
+            )
+
           set_offload_state(
-              True,
-              f"Cooling down ({gpu_temp}°C > {RELOAD_MAX_GPU_TEMP_C}°C target)",
-              active_mins,
-              current_milestone,
+              vram_offloaded,
+              idle_reason,
+              int((now - session_start_time) // 60)
+              if vram_offloaded and session_start_time > 0.0
+              else 0,
+              current_milestone if vram_offloaded else "",
           )
           last_state_sync = now
-        else:
-          temp_note = f" (GPU at {gpu_temp}°C)" if gpu_temp is not None else ""
-          print(
-              f"[Offloader] Game closed, {RELOAD_COOLDOWN_SEC:.0f}s cooldown"
-              f" passed{temp_note}."
-          )
-          if AUTO_RELOAD_ENABLED:
-            run_lms_command(RELOAD_CMD, "VRAM/RAM Reload")
-          vram_offloaded = False
-          set_offload_state(False, "Game exited; VRAM/RAM clear", 0, "")
-          last_state_sync = now
-      elif now - last_state_sync >= 10.0:
-        # Refresh heartbeat periodically while idle, waiting on cooldown, or cooling down
-        if not vram_offloaded:
-          idle_reason = "Game exited; VRAM/RAM clear"
-        elif now - last_game_seen_time < RELOAD_COOLDOWN_SEC:
-          rem = max(1, int(RELOAD_COOLDOWN_SEC - (now - last_game_seen_time)))
-          idle_reason = f"Post-game cooldown ({rem}s remaining)"
-        else:
-          idle_reason = (
-              f"Cooling down ({get_gpu_temp_c()}°C > {RELOAD_MAX_GPU_TEMP_C}°C target)"
-          )
-
-        set_offload_state(
-            vram_offloaded,
-            idle_reason,
-            int((now - session_start_time) // 60)
-            if vram_offloaded and session_start_time > 0.0
-            else 0,
-            current_milestone if vram_offloaded else "",
-        )
-        last_state_sync = now
 
       # Wait for either a WMI process-creation event or the short fallback poll timer
       wait_for_next_tick(proc_watcher, POLL_INTERVAL_SEC)

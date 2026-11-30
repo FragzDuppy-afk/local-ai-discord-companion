@@ -5,6 +5,7 @@ import urllib.parse
 import urllib.request
 from ddgs import DDGS
 from openai import OpenAI
+import logging
 
 # ==============================================================================
 # SEARCH & WEATHER TRIGGER DEFINITIONS
@@ -108,7 +109,7 @@ def extract_store_location_query(
 # ==============================================================================
 def _run_ddgs_backends(search_query: str, max_results: int = 4) -> list[str]:
     """Queries DDGS across reliable backends and formats clean bullet snippets."""
-    for backend in ["duckduckgo", "lite", "auto"]:
+    for backend in ["duckduckgo", "brave", "startpage", "auto"]:
         try:
             results = list(
                 DDGS().text(
@@ -135,6 +136,7 @@ def _run_ddgs_backends(search_query: str, max_results: int = 4) -> list[str]:
             if snippets:
                 return snippets
         except Exception as e:
+            logging.warning(f"[SEARCH WARNING] Backend '{backend}' failed: {e}")
             print(f"[SEARCH WARNING] Backend '{backend}' failed: {e}")
     return []
 
