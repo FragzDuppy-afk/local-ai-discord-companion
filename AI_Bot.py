@@ -19,25 +19,6 @@ from subsystems import submind
 
 load_dotenv()
 
-import logging
-
-
-# ==============================================================================
-# RUNTIME DIAGNOSTIC LOG (FOR OVERSEER UNIT 02 SELF-AUDIT)
-# ==============================================================================
-logging.basicConfig(
-    filename=os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_runtime.log"),
-    level=logging.WARNING,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-
-def _log_unhandled_exception(exc_type, exc_value, exc_traceback):
-    """Captures uncaught exceptions before pythonw.exe exits silently."""
-    if not issubclass(exc_type, KeyboardInterrupt):
-        logging.critical("Unhandled Exception:", exc_info=(exc_type, exc_value, exc_traceback))
-
-sys.excepthook = _log_unhandled_exception
-
 
 # ==============================================================================
 # 1. CONFIGURATION, PATHS & PRESET LOADER
@@ -484,7 +465,7 @@ def ask_static(
 # ==============================================================================
 @tasks.loop(seconds=20)
 async def system_monitor():
-    global sent_end_today, pending_cycle_end, game_paused, relaxed_mode, last_handled_milestone
+    global sent_end_today, sent_goodnight_today, pending_cycle_end, game_paused, relaxed_mode, last_handled_milestone
     now = datetime.now()
     channel = client.get_channel(CHANNEL_ID)
 
@@ -627,6 +608,9 @@ async def system_monitor():
         if channel:
             await channel.send(f"🕒 **Scheduled Goodnight Cycle, {USER_TITLE}:**\n{gn_msg}")
         if ok:
+            await asyncio.to_thread(
+                lifecycle.write_daemon_heartbeat, HEARTBEAT_FILE, "ai_bot.py", "goodnight"
+            )
             await client.close()
             return
 
@@ -684,6 +668,7 @@ async def on_error(event, *args, **kwargs):
 
 @client.event
 async def on_message(message):
+    global sent_goodnight_today
     if message.author == client.user or message.channel.id != CHANNEL_ID:
         return
 
@@ -742,6 +727,10 @@ async def on_message(message):
         )
         await message.channel.send(gn_msg)
         if ok:
+            sent_goodnight_today = True
+            await asyncio.to_thread(
+                lifecycle.write_daemon_heartbeat, HEARTBEAT_FILE, "ai_bot.py", "goodnight"
+            )
             await client.close()
         return
 
@@ -882,10 +871,13 @@ def main() -> None:
             sys.exit(1)
 
         while True:
+            locked, _ = lifecycle.is_lockout_active(LOCKOUT_FILE)
+            if locked or sent_goodnight_today:
+                break
             try:
                 client.run(DISCORD_TOKEN)
-                print(f"\n[SHUTDOWN] AI Bot stopped cleanly by {USER_TITLE}.")
-                break
+                logging.warning("Discord client.run() returned cleanly — reconnecting in 10s...")
+                time.sleep(10)
             except KeyboardInterrupt:
                 print(f"\n[SHUTDOWN] AI Bot stopped cleanly by {USER_TITLE}.")
                 break

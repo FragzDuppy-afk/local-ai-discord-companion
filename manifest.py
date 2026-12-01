@@ -3,6 +3,7 @@ import glob
 import hashlib
 import json
 import os
+import subprocess  # FIX: Added missing import for respawn_daemon()
 import sys
 import time
 import psutil
@@ -24,8 +25,13 @@ except ImportError:
 # 1. CONFIGURATION & GUARDRAILS
 # ==============================================================================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+RUNTIME_DIR = os.path.join(BASE_DIR, "runtime")
+os.makedirs(RUNTIME_DIR, exist_ok=True)
 BLUEPRINTS_DIR = os.path.join(BASE_DIR, "blueprints")
-LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
+
+# FIX: Standardized LOCKOUT_FILE paths (checks runtime/ first, fallback to base dir)
+LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
+LEGACY_LOCKOUT_FILE = os.path.join(BASE_DIR, "lockout.flag")
 
 DEFAULT_WEBHOOK_URL = os.getenv("MANIFEST_WEBHOOK_URL", "")
 UNIT_NAME = os.getenv("MANIFEST_NAME", "Overseer Unit 02")
@@ -44,6 +50,7 @@ cloud_client = CloudFallbackClient(
     model=os.getenv("GEMINI_MODEL", "gemma-4-26b-a4b-it"),
     reasoning_effort=os.getenv("GEMINI_REASONING_EFFORT", "minimal"),
 )
+
 
 # ==============================================================================
 # 2. DISCORD WEBHOOK RELAY & TWIN STARTUP PING
@@ -145,17 +152,22 @@ def translate_crash_trace(game_name: str, trace_text: str) -> str | None:
         },
     ]
 
-    return cloud_client.query(
-        system_prompt="",
-        chat_history=[],
-        messages_override=messages,
-        max_tokens=250,
-        temperature=0.3,
-    )
+    # SAFEGUARD: Guard cloud API call so network/rate-limit errors never stall log tailing
+    try:
+        return cloud_client.query(
+            system_prompt="",
+            chat_history=[],
+            messages_override=messages,
+            max_tokens=250,
+            temperature=0.3,
+        )
+    except Exception as e:
+        print(f"[MANIFEST TRANSLATOR WARNING] Cloud query failed: {e}")
+        return None
 
 
 # ==============================================================================
-# 4. BLUEPRINT LOADER & PROCESS HELPERS
+# 4. BLUEPRINT LOADER & SINGLE-PASS PROCESS SNAPSHOT
 # ==============================================================================
 def load_blueprints() -> list[dict]:
     """Reads all enabled .json files inside the blueprints/ folder."""
@@ -175,22 +187,33 @@ def load_blueprints() -> list[dict]:
     return blueprints
 
 
-def is_process_running(exe_name: str) -> bool:
-    """Checks if the target executable is currently active."""
-    target = exe_name.lower()
-    for proc in psutil.process_iter(["name"]):
+def snapshot_active_processes() -> tuple[set[str], list[str]]:
+    """
+    SAFEGUARD: Single-pass process scan per poll cycle.
+    Returns (lowercase_exe_names, lowercase_python_cmdlines) to avoid repeated psutil walks.
+    """
+    exe_names: set[str] = set()
+    python_cmdlines: list[str] = []
+
+    for proc in psutil.process_iter(["name", "cmdline"]):
         try:
-            if proc.info["name"] and proc.info["name"].lower() == target:
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            name = (proc.info["name"] or "").lower()
+            if not name:
+                continue
+            exe_names.add(name)
+            if "python" in name:
+                cmdline = " ".join(proc.info["cmdline"] or []).lower()
+                if cmdline:
+                    python_cmdlines.append(cmdline)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
-    return False
+
+    return exe_names, python_cmdlines
 
 
 # ==============================================================================
 # 4B. AMBER BLACK-BOX DIAGNOSTICS & HEARTBEAT AUTO-HEALER
 # ==============================================================================
-LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
 HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "daemon_heartbeats.json")
 HEALTH_BRIDGE_FILE = os.path.join(RUNTIME_DIR, "system_health.json")
 BLACKBOX_LOG = os.path.join(RUNTIME_DIR, "amber_blackbox.log")
@@ -198,6 +221,7 @@ BOT_RUNTIME_LOG = os.path.join(RUNTIME_DIR, "bot_runtime.log")
 
 HEARTBEAT_STALE_SEC = float(os.getenv("AMBER_HEARTBEAT_STALE_SEC", "50.0"))
 MAX_RESTARTS_PER_HOUR = int(os.getenv("AMBER_MAX_RESTARTS_PER_HOUR", "3"))
+MAX_BLACKBOX_BYTES = 1_048_576  # 1 MB cap to prevent unbounded log bloat
 
 MANAGED_DAEMONS = {
     "offloader.py": "offloader.py",
@@ -218,20 +242,16 @@ def _get_silent_python_exe() -> str:
     return sys.executable or "python3"
 
 
-def _is_script_running(script_filename: str) -> bool:
-    """Checks if a Python daemon matching script_filename is currently active."""
-    target = script_filename.lower()
-    for proc in psutil.process_iter(["name", "cmdline"]):
-        try:
-            name = (proc.info["name"] or "").lower()
-            if "python" not in name:
-                continue
-            cmdline = " ".join(proc.info["cmdline"] or []).lower()
-            if target in cmdline:
-                return True
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
-    return False
+def _rotate_blackbox_if_needed() -> None:
+    """SAFEGUARD: Rotates amber_blackbox.log to .bak once it exceeds 1 MB."""
+    try:
+        if os.path.exists(BLACKBOX_LOG) and os.path.getsize(BLACKBOX_LOG) > MAX_BLACKBOX_BYTES:
+            bak_path = BLACKBOX_LOG + ".bak"
+            if os.path.exists(bak_path):
+                os.remove(bak_path)
+            os.replace(BLACKBOX_LOG, bak_path)
+    except OSError:
+        pass
 
 
 def capture_blackbox_snapshot(trigger_reason: str) -> str:
@@ -266,6 +286,7 @@ def capture_blackbox_snapshot(trigger_reason: str) -> str:
         + "=" * 60 + "\n"
     )
     try:
+        _rotate_blackbox_if_needed()
         with open(BLACKBOX_LOG, "a", encoding="utf-8") as f:
             f.write(snapshot)
     except OSError:
@@ -304,6 +325,96 @@ def respawn_daemon(script_filename: str) -> bool:
         return False
 
 
+def run_self_diagnostics(
+    now: float,
+    python_cmdlines: list[str],
+    restart_history: dict[str, list[float]],
+    last_shed_level: int,
+    heavy_workload_active: bool,
+) -> int:
+    """
+    SAFEGUARD: Isolated self-diagnostic & auto-healer routine.
+    Wrapped in try/except by caller so diagnostic hiccups never interrupt blueprint watches.
+    """
+    lifecycle.write_daemon_heartbeat(HEARTBEAT_FILE, "manifest.py", status="supervising")
+
+    # 1. Check if Violet flagged a system-wide memory pressure tier
+    health = lifecycle.read_json_safe(HEALTH_BRIDGE_FILE, {"shed_level": 0})
+    shed_level = int(health.get("shed_level", 0))
+    if shed_level > last_shed_level:
+        diag = capture_blackbox_snapshot(f"Load-Shedding Escalated to Tier {shed_level}")
+        send_broadcast(
+            webhook_url=DEFAULT_WEBHOOK_URL,
+            title=f"🟠 [AMBER DIRECTIVE // LOAD-SHEDDING TIER {shed_level}]",
+            description=(
+                "Memory pressure detected. Instructing `AI_Bot.py` to trim non-essential "
+                "context & background features to protect active session stability."
+            ),
+            color=COLOR_AMBER,
+            fields=[{"name": "Black-Box Telemetry", "value": diag, "inline": False}],
+        )
+    elif shed_level == 0 and last_shed_level > 0:
+        send_broadcast(
+            webhook_url=DEFAULT_WEBHOOK_URL,
+            title="🟢 [AMBER DIRECTIVE // FULL CAPABILITY RESTORED]",
+            description="Memory pressure cleared. Restoring full `AI_Bot.py` context and local relays.",
+            color=0x00FF7F,
+        )
+
+    # 2. Double heartbeat grace window while a heavy game/mod blueprint is active
+    effective_stale_sec = HEARTBEAT_STALE_SEC * 2.0 if heavy_workload_active else HEARTBEAT_STALE_SEC
+
+    # 3. Check heartbeats for managed daemons
+    heartbeats = lifecycle.read_json_safe(HEARTBEAT_FILE, {})
+    for key, filename in MANAGED_DAEMONS.items():
+        entry = heartbeats.get(key)
+        if not entry or entry.get("status") == "goodnight":
+            continue
+
+        last_hb = float(entry.get("heartbeat_ts", 0.0))
+        stale = (now - last_hb) > effective_stale_sec
+        target_lower = filename.lower()
+        alive = any(target_lower in cmd for cmd in python_cmdlines)
+
+        if stale or not alive:
+            recent_restarts = [t for t in restart_history[key] if (now - t) < 3600.0]
+            restart_history[key] = recent_restarts
+
+            if len(recent_restarts) >= MAX_RESTARTS_PER_HOUR:
+                continue
+
+            reason = (
+                f"{filename} unresponsive (heartbeat stale {now - last_hb:.0f}s)"
+                if alive
+                else f"{filename} process exited unexpectedly"
+            )
+            diag = capture_blackbox_snapshot(reason)
+
+            pid = entry.get("pid")
+            if alive and pid:
+                try:
+                    psutil.Process(int(pid)).terminate()
+                    time.sleep(1)
+                except Exception:
+                    pass
+
+            if respawn_daemon(filename):
+                restart_history[key].append(now)
+                lifecycle.write_daemon_heartbeat(HEARTBEAT_FILE, key, status="restarting")
+                send_broadcast(
+                    webhook_url=DEFAULT_WEBHOOK_URL,
+                    title=f"🛠️ [AMBER SELF-HEAL // RESPAWNED {filename.upper()}]",
+                    description=(
+                        f"Detected fault: **{reason}**.\n"
+                        f"Auto-restarted cleanly (`{len(restart_history[key])}/{MAX_RESTARTS_PER_HOUR}` restarts used this hour)."
+                    ),
+                    color=COLOR_AMBER,
+                    fields=[{"name": "Black-Box Snapshot", "value": diag, "inline": False}],
+                )
+
+    return shed_level
+
+
 # ==============================================================================
 # 5. MAIN TELEMETRY LOOP
 # ==============================================================================
@@ -325,84 +436,40 @@ def run_manifest() -> None:
         restart_history: dict[str, list[float]] = {k: [] for k in MANAGED_DAEMONS}
         last_shed_level = 0
 
+        hb_init = lifecycle.read_json_safe(HEARTBEAT_FILE, {})
+        for daemon_key in MANAGED_DAEMONS:
+            if daemon_key not in hb_init:
+                lifecycle.write_daemon_heartbeat(
+                    HEARTBEAT_FILE, daemon_key, status="expected"
+                )
+
         while True:
+            # Check both runtime/ and root lockout flags
+            # Check both runtime/ and root lockout flags
             locked, lock_reason = lifecycle.is_lockout_active(LOCKOUT_FILE)
+            if not locked:
+                locked, lock_reason = lifecycle.is_lockout_active(LEGACY_LOCKOUT_FILE)
             if locked:
                 print(f"[Manifest] LOTO Lockout active ({lock_reason}) — halting daemon.")
                 break
 
-            blueprints = load_blueprints()
-            # 0. Amber Heartbeat Watchdog & Load-Shedding Check
             now = time.time()
-            lifecycle.write_daemon_heartbeat(HEARTBEAT_FILE, "manifest.py", status="supervising")
+            blueprints = load_blueprints()
+            exe_names, python_cmdlines = snapshot_active_processes()
 
-            # Check if Violet flagged a system-wide memory pressure tier
-            health = lifecycle.read_json_safe(HEALTH_BRIDGE_FILE, {"shed_level": 0})
-            shed_level = int(health.get("shed_level", 0))
-            if shed_level > last_shed_level:
-                diag = capture_blackbox_snapshot(f"Load-Shedding Escalated to Tier {shed_level}")
-                send_broadcast(
-                    webhook_url=DEFAULT_WEBHOOK_URL,
-                    title=f"🟠 [AMBER DIRECTIVE // LOAD-SHEDDING TIER {shed_level}]",
-                    description=(
-                        "Memory pressure detected. Instructing `AI_Bot.py` to trim non-essential "
-                        "context & background features to protect active session stability."
-                    ),
-                    color=COLOR_AMBER,
-                    fields=[{"name": "Black-Box Telemetry", "value": diag, "inline": False}],
+            # 0. Isolated Amber Self-Diagnostics & Auto-Healer
+            try:
+                last_shed_level = run_self_diagnostics(
+                    now=now,
+                    python_cmdlines=python_cmdlines,
+                    restart_history=restart_history,
+                    last_shed_level=last_shed_level,
+                    heavy_workload_active=bool(active_sessions),
                 )
-            elif shed_level == 0 and last_shed_level > 0:
-                send_broadcast(
-                    webhook_url=DEFAULT_WEBHOOK_URL,
-                    title="🟢 [AMBER DIRECTIVE // FULL CAPABILITY RESTORED]",
-                    description="Memory pressure cleared. Restoring full `AI_Bot.py` context and local relays.",
-                    color=0x00FF7F,
-                )
-            last_shed_level = shed_level
+            except Exception as diag_err:
+                print(f"[AMBER DIAGNOSTIC WARNING] Isolated check fault (blueprints unaffected): {diag_err}")
 
-            # Check heartbeats for managed daemons (only once they have checked in at least once)
-            heartbeats = lifecycle.read_json_safe(HEARTBEAT_FILE, {})
-            for key, filename in MANAGED_DAEMONS.items():
-                entry = heartbeats.get(key)
-                if not entry:
-                    continue
-
-                last_hb = float(entry.get("heartbeat_ts", 0.0))
-                stale = (now - last_hb) > HEARTBEAT_STALE_SEC
-                alive = _is_script_running(filename)
-
-                if stale or not alive:
-                    # Prune restart timestamps older than 1 hour (circuit breaker)
-                    recent_restarts = [t for t in restart_history[key] if (now - t) < 3600.0]
-                    restart_history[key] = recent_restarts
-
-                    if len(recent_restarts) >= MAX_RESTARTS_PER_HOUR:
-                        continue
-
-                    reason = f"{filename} unresponsive (heartbeat stale {now - last_hb:.0f}s)" if alive else f"{filename} process exited unexpectedly"
-                    diag = capture_blackbox_snapshot(reason)
-
-                    # Terminate hung process before clean respawn
-                    pid = entry.get("pid")
-                    if alive and pid:
-                        try:
-                            psutil.Process(int(pid)).terminate()
-                            time.sleep(1)
-                        except Exception:
-                            pass
-
-                    if respawn_daemon(filename):
-                        restart_history[key].append(now)
-                        # Reset heartbeat timestamp so it gets a fresh grace window
-                        lifecycle.write_daemon_heartbeat(HEARTBEAT_FILE, key, status="restarting")
-                        send_broadcast(
-                            webhook_url=DEFAULT_WEBHOOK_URL,
-                            title=f"🛠️ [AMBER SELF-HEAL // RESPAWNED {filename.upper()}]",
-                            description=f"Detected fault: **{reason}**.\nAuto-restarted cleanly (`{len(restart_history[key])}/{MAX_RESTARTS_PER_HOUR}` restarts used this hour).",
-                            color=COLOR_AMBER,
-                            fields=[{"name": "Black-Box Snapshot", "value": diag, "inline": False}],
-                        )
-
+            # 1-3. Blueprint Log & Process Telemetry Loop
             for bp in blueprints:
                 name = bp.get("blueprint_name", "Unknown Directive")
                 exe = bp.get("target", {}).get("process_name", "")
@@ -414,7 +481,7 @@ def run_manifest() -> None:
                 auto_translate = translator_cfg.get("enabled", True)
                 cooldown = float(translator_cfg.get("cooldown_seconds", CLOUD_COOLDOWN_SEC))
 
-                running = is_process_running(exe)
+                running = exe.lower() in exe_names
 
                 # 1. TARGET JUST LAUNCHED -> ENGAGE CONDUITS
                 if running and exe not in active_sessions:

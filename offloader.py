@@ -104,6 +104,7 @@ RELOAD_CMD = ["lms", "load", LLM_MODEL, "--gpu", "max"]
 # 0.25s fallback poll keeps reaction fast even without WMI
 POLL_INTERVAL_SEC = float(os.getenv("OFFLOADER_POLL_INTERVAL", "0.25"))
 RELOAD_COOLDOWN_SEC = float(os.getenv("OFFLOADER_RELOAD_COOLDOWN", "20.0"))
+LMS_TIMEOUT_SEC = float(os.getenv("LMS_TIMEOUT_SEC", "20.0"))
 VRAM_SETTLE_MAX_WAIT_SEC = float(os.getenv("OFFLOADER_VRAM_SETTLE_SEC", "8.0"))
 VRAM_SETTLE_TARGET_PCT = float(os.getenv("OFFLOADER_VRAM_TARGET_PCT", "40.0"))
 
@@ -345,6 +346,7 @@ def main():
     session_start_time = 0.0
     current_milestone = ""
     last_state_sync = 0.0
+    next_unload_attempt = 0.0  # Prevents 0.25s retry spam if `lms` CLI fails
     set_offload_state(False, "Offloader initialized")
 
     while True:
@@ -375,7 +377,7 @@ def main():
 
         milestone_changed = current_milestone != prev_milestone
 
-        if not vram_offloaded:
+        if not vram_offloaded and now >= next_unload_attempt:
           print(f"[Offloader] Heavy game detected: {trigger_source}")
           if run_lms_command(UNLOAD_CMD, "VRAM/RAM Unload"):
             settled_pct = wait_for_vram_release()
@@ -384,6 +386,7 @@ def main():
             )
             print(f"[Offloader] Unload handoff complete{settle_note}.")
             vram_offloaded = True
+            next_unload_attempt = 0.0
             set_offload_state(
                 True,
                 f"Unloaded for {trigger_source}",
@@ -391,14 +394,16 @@ def main():
                 current_milestone,
             )
             last_state_sync = time.time()
-        elif milestone_changed or (now - last_state_sync >= 10.0):
-          set_offload_state(
-              True,
-              f"Unloaded for {trigger_source}",
-              session_mins,
-              current_milestone,
-          )
-          last_state_sync = now
+          else:
+            # Back off 15s before retrying so a missing/hung CLI doesn't peg CPU
+            next_unload_attempt = time.time() + 15.0
+            set_offload_state(
+                False,
+                f"Unload failed for {trigger_source} (retrying in 15s)",
+                session_mins,
+                current_milestone,
+            )
+            last_state_sync = time.time()
 
       else:
         if session_start_time > 0.0 and (

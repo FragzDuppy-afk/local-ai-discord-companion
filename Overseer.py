@@ -49,6 +49,7 @@ SAMPLE_LOG_INTERVAL_SEC = float(os.getenv("OVERSEER_SAMPLE_INTERVAL", "10.0"))
 DRIFT_DELTA_PERCENT = float(os.getenv("OVERSEER_DRIFT_DELTA", "25.0"))
 MIN_BASELINE_SAMPLES = int(os.getenv("OVERSEER_MIN_BASELINE_SAMPLES", "60"))
 OFFLOADER_STALE_SEC = float(os.getenv("OVERSEER_OFFLOADER_STALE_SEC", "15.0"))
+LMS_TIMEOUT_SEC = float(os.getenv("LMS_TIMEOUT_SEC", "20.0"))
 
 
 # Embed Colors matched to Overseer's purple avatar & alert severity

@@ -13,26 +13,38 @@ if exist ".venv\Scripts\pythonw.exe" set "PYW_EXE=.venv\Scripts\pythonw.exe"
 
 REM Check if any of the four background scripts are currently running
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$targets = @('ai_bot.py', 'offloader.py', 'overseer.py', 'manifest.py'); " ^
+  "$targets = @('manifest.py', 'ai_bot.py', 'overseer.py', 'offloader.py'); " ^
   "$running = Get-CimInstance Win32_Process | Where-Object { ($_.Name -match '^pythonw?\.exe$') -and ($_.CommandLine -match ($targets -join '|')) }; " ^
   "if ($running) { exit 0 } else { exit 1 }"
 
 if %errorlevel%==0 (
-    echo [TOGGLE] Active processes detected. Shutting down AI Bot suite...
+    echo [TOGGLE] Active processes detected. Shutting down AI Bot suite in safe order...
+    
+    REM Terminate manifest.py FIRST so Amber's auto-healer cannot respawn daemons mid-shutdown
     powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-      "$targets = @('ai_bot.py', 'offloader.py', 'overseer.py', 'manifest.py'); " ^
-      "Get-CimInstance Win32_Process | Where-Object { ($_.Name -match '^pythonw?\.exe$') -and ($_.CommandLine -match ($targets -join '|')) } | ForEach-Object { " ^
-      "  Write-Host ('Stopping PID ' + $_.ProcessId + ': ' + $_.CommandLine); " ^
-      "  Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue " ^
+      "$order = @('manifest.py', 'ai_bot.py', 'overseer.py', 'offloader.py'); " ^
+      "foreach ($t in $order) { " ^
+      "  Get-CimInstance Win32_Process | Where-Object { ($_.Name -match '^pythonw?\.exe$') -and ($_.CommandLine -match $t) } | ForEach-Object { " ^
+      "    Write-Host ('Stopping ' + $t + ' (PID ' + $_.ProcessId + ')'); " ^
+      "    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue " ^
+      "  }; " ^
+      "  Start-Sleep -Milliseconds 300 " ^
       "}"
-    if exist "offloader_state.json" del /f /q "offloader_state.json"
-    if exist "daemon_heartbeats.json" del /f /q "daemon_heartbeats.json"
-    if exist "system_health.json" del /f /q "system_health.json"
-    if exist "lms_cli.lock" del /f /q "lms_cli.lock"
+
+    REM Clean both root and runtime\ state files so stale heartbeats/locks never block next boot
+    for %%F in (offloader_state.json daemon_heartbeats.json system_health.json lms_cli.lock lockout.flag) do (
+        if exist "%%F" del /f /q "%%F"
+        if exist "runtime\%%F" del /f /q "runtime\%%F"
+    )
+
     echo [TOGGLE] AI Bot suite stopped cleanly.
     timeout /t 2 /nobreak >nul
     exit /b 0
 ) else (
+    REM Clear any leftover lockout flags before starting fresh
+    if exist "lockout.flag" del /f /q "lockout.flag"
+    if exist "runtime\lockout.flag" del /f /q "runtime\lockout.flag"
+
     REM Run Sentinel pre-flight syntax & secret check before launching daemons
     if exist "purposed\sentinel.py" (
         echo [TOGGLE] Running Sentinel pre-flight check...
@@ -45,14 +57,14 @@ if %errorlevel%==0 (
         )
     )
 
-    echo [TOGGLE] Starting AI Bot, Offloader, Overseer, and Manifest silently...
+    echo [TOGGLE] Starting Offloader, Overseer, AI Bot, and Manifest silently...
     start "" "%PYW_EXE%" "offloader.py"
     timeout /t 1 /nobreak >nul
-    start "" "%PYW_EXE%" "overseer.py"
+    start "" "%PYW_EXE%" "Overseer.py"
     timeout /t 1 /nobreak >nul
+    start "" "%PYW_EXE%" "AI_Bot.py"
+    timeout /t 2 /nobreak >nul
     start "" "%PYW_EXE%" "manifest.py"
-    timeout /t 1 /nobreak >nul
-    start "" "%PYW_EXE%" "ai_bot.py"
     echo [TOGGLE] AI Bot suite launched.
     timeout /t 2 /nobreak >nul
     exit /b 0
