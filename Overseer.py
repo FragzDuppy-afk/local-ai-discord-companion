@@ -37,8 +37,10 @@ LMS_LOCK_FILE = os.path.join(RUNTIME_DIR, "lms_cli.lock")
 LOCKOUT_FILE = os.path.join(RUNTIME_DIR, "lockout.flag")
 HEARTBEAT_FILE = os.path.join(RUNTIME_DIR, "daemon_heartbeats.json")
 HEALTH_BRIDGE_FILE = os.path.join(RUNTIME_DIR, "system_health.json")
+ALERT_STATE_FILE = os.path.join(RUNTIME_DIR, "alert_state.json")
+EXPECTED_RAM_GB = float(os.getenv("OVERSEER_EXPECTED_RAM_GB", "32.0"))
+GPU_TEMP_ALERT_C = float(os.getenv("OVERSEER_GPU_TEMP_ALERT_C", "82.0"))
 DRIFT_RESET_DELTA_PERCENT = float(os.getenv("OVERSEER_DRIFT_RESET_DELTA", "12.0"))
-
 
 VRAM_THRESHOLD_PERCENT = float(os.getenv("OVERSEER_VRAM_THRESHOLD", "85.0"))
 RAM_THRESHOLD_PERCENT = float(os.getenv("OVERSEER_RAM_THRESHOLD", "85.0"))
@@ -48,8 +50,16 @@ ALERT_COOLDOWN_SEC = int(os.getenv("OVERSEER_ALERT_COOLDOWN", "300"))
 SAMPLE_LOG_INTERVAL_SEC = float(os.getenv("OVERSEER_SAMPLE_INTERVAL", "10.0"))
 DRIFT_DELTA_PERCENT = float(os.getenv("OVERSEER_DRIFT_DELTA", "25.0"))
 MIN_BASELINE_SAMPLES = int(os.getenv("OVERSEER_MIN_BASELINE_SAMPLES", "60"))
+DRIFT_STARTUP_GRACE_SEC = float(os.getenv("OVERSEER_DRIFT_STARTUP_GRACE", "90.0"))
 OFFLOADER_STALE_SEC = float(os.getenv("OVERSEER_OFFLOADER_STALE_SEC", "15.0"))
 LMS_TIMEOUT_SEC = float(os.getenv("LMS_TIMEOUT_SEC", "20.0"))
+# Optional expected RAM baseline in GB (auto-detects installed capacity if unset in .env)
+_expected_ram_env = os.getenv("OVERSEER_EXPECTED_RAM_GB", "").strip()
+EXPECTED_RAM_GB = (
+    float(_expected_ram_env)
+    if _expected_ram_env
+    else round(psutil.virtual_memory().total / (1024**3), 1)
+)
 
 
 # Embed Colors matched to Overseer's purple avatar & alert severity
@@ -176,7 +186,7 @@ def check_and_relieve_memory(
       )
 
     try:
-      with hardware.lms_cli_lock(LMS_LOCK_FILE):
+      with _lms_cli_lock():
         subprocess.run(
             ["lms", "unload", "--all"],
             check=True,
@@ -210,7 +220,7 @@ def check_and_relieve_memory(
 
 
 # ==============================================================================
-# 3. HARDWARE & PROCESS TELEMETRY HELPERS
+# 3. HARDWARE & PROCESS TELEMETRY HELPERS (ZERO-POWERSHELL EDITION)
 # ==============================================================================
 def get_gpu_vram_stats(handle) -> tuple[float, float, float]:
   """Returns (used_mb, total_mb, used_percent) for the primary NVIDIA GPU."""
@@ -224,6 +234,99 @@ def get_gpu_vram_stats(handle) -> tuple[float, float, float]:
     return used_mb, total_mb, percent
   except pynvml.NVMLError:
     return 0.0, 0.0, 0.0
+
+
+def _query_wddm_gpu_process_mb() -> dict[int, float]:
+  """
+  Lightweight native Windows C++ counter fallback (typeperf.exe).
+  Avoids spawning PowerShell/.NET CLR when NVML per-process VRAM is hidden by WDDM.
+  Returns {pid: dedicated_vram_mb}.
+  """
+  if os.name != "nt":
+    return {}
+
+  pid_vram_mb: dict[int, float] = {}
+  try:
+    res = subprocess.run(
+        [
+            "typeperf",
+            r"\GPU Process Memory(*)\Dedicated Usage",
+            "-sc",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=4,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if res.returncode != 0 or not res.stdout:
+      return {}
+
+    # typeperf outputs CSV lines: header row with instance names, followed by numeric value row
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip().startswith('"')]
+    if len(lines) < 2:
+      return {}
+
+    headers = [h.strip('"') for h in lines[0].split('","')]
+    values = [v.strip('"') for v in lines[-1].split('","')]
+
+    for header, val_str in zip(headers[1:], values[1:]):
+      match = re.search(r"pid_(\d+)_", header)
+      if not match:
+        continue
+      try:
+        mb = float(val_str) / (1024**2)
+        if mb >= 1.0:
+          pid = int(match.group(1))
+          pid_vram_mb[pid] = pid_vram_mb.get(pid, 0.0) + mb
+      except ValueError:
+        continue
+  except Exception:
+    pass
+
+  return pid_vram_mb
+
+
+def get_llama_vram_percent(handle, total_vram_mb: float) -> float:
+  """Returns the percentage of total GPU VRAM currently held by llama-server.exe."""
+  if total_vram_mb <= 0:
+    return 0.0
+
+  # Find active llama-server.exe PIDs quickly via psutil
+  llama_pids = set()
+  for p in psutil.process_iter(["pid", "name"]):
+    try:
+      if (p.info["name"] or "").lower() == "llama-server.exe":
+        llama_pids.add(p.info["pid"])
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+      continue
+
+  if not llama_pids:
+    return 0.0
+
+  # 1. Try NVML first
+  if NVML_AVAILABLE and handle is not None:
+    try:
+      nv_procs = pynvml.nvmlDeviceGetComputeRunningProcesses(
+          handle
+      ) + pynvml.nvmlDeviceGetGraphicsRunningProcesses(handle)
+      llama_mb = sum(
+          (item.usedGpuMemory or 0) / (1024**2)
+          for item in nv_procs
+          if item.pid in llama_pids
+      )
+      if llama_mb > 0:
+        return (llama_mb / total_vram_mb) * 100.0
+    except pynvml.NVMLError:
+      pass
+
+  # 2. Native WDDM Fallback via typeperf.exe (zero PowerShell/.NET overhead)
+  wddm_map = _query_wddm_gpu_process_mb()
+  llama_mb = sum(wddm_map.get(pid, 0.0) for pid in llama_pids)
+  if llama_mb > 0:
+    return (llama_mb / total_vram_mb) * 100.0
+
+  return 0.0
 
 
 def get_gpu_name(handle) -> str:
@@ -254,7 +357,7 @@ def get_top_ram_processes(limit: int = 3) -> str:
 
 
 def get_top_vram_processes(handle, limit: int = 3) -> str:
-  """Finds top GPU VRAM consumers via NVML, falling back to Windows PDH counters."""
+  """Finds top GPU VRAM consumers via NVML, falling back to native typeperf counters."""
   # 1. Try NVML first
   if NVML_AVAILABLE and handle is not None:
     try:
@@ -279,47 +382,21 @@ def get_top_vram_processes(handle, limit: int = 3) -> str:
     except pynvml.NVMLError:
       pass
 
-  # 2. Windows WDDM Fallback via PowerShell PDH GPU Process Memory counters
-  if os.name == "nt":
-    try:
-      cmd = [
-          "powershell",
-          "-NoProfile",
-          "-Command",
-          r"(Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples | Select-Object InstanceName, CookedValue | ConvertTo-Json",
-      ]
-      res = subprocess.run(
-          cmd,
-          capture_output=True,
-          text=True,
-          timeout=4,
-          creationflags=subprocess.CREATE_NO_WINDOW,
-      )
-      if res.returncode == 0 and res.stdout.strip():
-        samples = json.loads(res.stdout)
-        if isinstance(samples, dict):
-          samples = [samples]
-        merged = {}
-        for s in samples:
-          mb = float(s.get("CookedValue", 0)) / (1024**2)
-          if mb < 1.0:
-            continue
-          match = re.search(r"pid_(\d+)_", s.get("InstanceName", ""))
-          if match:
-            pid = int(match.group(1))
-            try:
-              name = psutil.Process(pid).name()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-              name = f"PID {pid}"
-            merged[name] = merged.get(name, 0.0) + mb
+  # 2. Native WDDM Fallback via typeperf.exe (zero PowerShell/.NET overhead)
+  wddm_map = _query_wddm_gpu_process_mb()
+  if wddm_map:
+    merged = {}
+    for pid, mb in wddm_map.items():
+      try:
+        name = psutil.Process(pid).name()
+      except (psutil.NoSuchProcess, psutil.AccessDenied):
+        name = f"PID {pid}"
+      merged[name] = merged.get(name, 0.0) + mb
 
-        if merged:
-          sorted_gpu = sorted(merged.items(), key=lambda x: x[1], reverse=True)
-          return "\n".join(
-              f"• {name}: {mb:.0f} MB" for name, mb in sorted_gpu[:limit]
-          )
-    except Exception:
-      pass
+    sorted_gpu = sorted(merged.items(), key=lambda x: x[1], reverse=True)
+    return "\n".join(
+        f"• {name}: {mb:.0f} MB" for name, mb in sorted_gpu[:limit]
+    )
 
   return "• No active GPU VRAM consumers reported"
 
@@ -422,6 +499,75 @@ def flush_pending_alerts() -> None:
     else:
       break  # Stop flushing if network is still down
 
+def evaluate_latched_anomaly(gpu_handle, ram_percent: float, vram_percent: float) -> None:
+  """Persists latched capacity/thermal alerts in runtime/alert_state.json using numbers only."""
+  total_ram_gb = round(psutil.virtual_memory().total / (1024**3), 1)
+  gpu_temp_c = None
+  if NVML_AVAILABLE and gpu_handle is not None:
+    try:
+      gpu_temp_c = float(
+          pynvml.nvmlDeviceGetTemperature(gpu_handle, pynvml.NVML_TEMPERATURE_GPU)
+      )
+    except pynvml.NVMLError:
+      gpu_temp_c = None
+
+  state = lifecycle.read_json_safe(
+      ALERT_STATE_FILE,
+      {"ram_capacity_latched": False, "gpu_temp_latched": False},
+  )
+  changed = False
+
+  # Latch when usable RAM drops meaningfully below expected capacity (e.g., an unseated DIMM).
+  low_capacity = total_ram_gb < (EXPECTED_RAM_GB - 4.0)
+  if low_capacity and not state.get("ram_capacity_latched", False):
+    state["ram_capacity_latched"] = True
+    changed = True
+    send_discord_embed(
+        title="[OVERSEER // LATCHED CAPACITY ANOMALY]",
+        description=(
+            f"total_ram_gb={total_ram_gb:.1f} | expected_ram_gb={EXPECTED_RAM_GB:.1f}"
+            f" | ram_pct={ram_percent:.1f} | vram_pct={vram_percent:.1f}"
+        ),
+        color=COLOR_WARNING,
+    )
+  elif not low_capacity and state.get("ram_capacity_latched", False):
+    state["ram_capacity_latched"] = False
+    changed = True
+    send_discord_embed(
+        title="[OVERSEER // CAPACITY RESTORED]",
+        description=(
+            f"total_ram_gb={total_ram_gb:.1f} | expected_ram_gb={EXPECTED_RAM_GB:.1f}"
+        ),
+        color=COLOR_RESOLVED,
+    )
+
+  # Latch on GPU thermal spike; clear only after cooling 5 C below threshold.
+  if gpu_temp_c is not None:
+    if gpu_temp_c >= GPU_TEMP_ALERT_C and not state.get("gpu_temp_latched", False):
+      state["gpu_temp_latched"] = True
+      changed = True
+      send_discord_embed(
+          title="[OVERSEER // LATCHED THERMAL ANOMALY]",
+          description=(
+              f"gpu_temp_c={gpu_temp_c:.0f} | threshold_c={GPU_TEMP_ALERT_C:.0f}"
+              f" | ram_pct={ram_percent:.1f} | vram_pct={vram_percent:.1f}"
+          ),
+          color=COLOR_CRITICAL,
+      )
+    elif (
+        gpu_temp_c <= (GPU_TEMP_ALERT_C - 5.0)
+        and state.get("gpu_temp_latched", False)
+    ):
+      state["gpu_temp_latched"] = False
+      changed = True
+      send_discord_embed(
+          title="[OVERSEER // THERMAL NORMALIZED]",
+          description=f"gpu_temp_c={gpu_temp_c:.0f} | threshold_c={GPU_TEMP_ALERT_C:.0f}",
+          color=COLOR_RESOLVED,
+      )
+
+  if changed:
+    lifecycle.write_json_atomic(ALERT_STATE_FILE, state)
 
 def send_startup_ping(gpu_handle) -> None:
   """Sends a one-time purple boot embed with rolling baseline info."""
@@ -518,6 +664,9 @@ def main():
     vram_drift_start = 0.0
     last_ram_drift_alert = 0.0
     last_vram_drift_alert = 0.0
+    startup_time = time.time()
+    last_llama_vram_check = 0.0
+    cached_llama_vram_pct = 0.0
 
     while True:
       now = time.time()
@@ -562,6 +711,7 @@ def main():
         )
         last_sample_log = now
         flush_pending_alerts()  # Drain any offline alerts when network is healthy
+        evaluate_latched_anomaly(gpu_handle, ram_percent, vram_percent)
 
       # 2. Prune old SQLite rows once per hour to preserve disk headroom
       if now - last_prune_time >= 3600.0:
@@ -702,12 +852,19 @@ def main():
           )
           vram_alert_active = False
 
-      # 5. Guarded Early Baseline-Drift Check (Muted while gaming/offloaded + Hysteresis)
-      if not offloader_state["vram_offloaded"]:
+      # 5. Guarded Early Baseline-Drift Check (Muted at startup + while gaming/offloaded)
+      if (
+          not offloader_state["vram_offloaded"]
+          and (now - startup_time >= DRIFT_STARTUP_GRACE_SEC)
+      ):
         baseline = telemetry_db.get_rolling_baseline(24.0)
         if baseline["samples"] >= MIN_BASELINE_SAMPLES:
           ram_delta = ram_percent - baseline["avg_ram"]
-          vram_delta = vram_percent - baseline["avg_vram"]
+          if now - last_llama_vram_check >= 10.0:
+            cached_llama_vram_pct = get_llama_vram_percent(gpu_handle, total_vram)
+            last_llama_vram_check = now
+          non_llm_vram_pct = max(0.0, vram_percent - cached_llama_vram_pct)
+          vram_delta = non_llm_vram_pct - baseline["avg_vram"]
 
           # --- Early RAM Drift (Fires once per climb; resets only when drift drops) ---
           if ram_delta <= DRIFT_RESET_DELTA_PERCENT:

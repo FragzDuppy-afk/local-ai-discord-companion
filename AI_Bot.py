@@ -1,4 +1,6 @@
 import asyncio
+import cloud_router
+import browser_bridge
 import ctypes
 from datetime import datetime
 import json
@@ -12,6 +14,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 from openai import OpenAI
 import logging
+from logging.handlers import RotatingFileHandler
 
 from subsystems import hardware
 from subsystems import lifecycle
@@ -30,8 +33,14 @@ os.makedirs(RUNTIME_DIR, exist_ok=True)
 # ==============================================================================
 # RUNTIME DIAGNOSTIC LOG (FOR OVERSEER UNIT 02 SELF-AUDIT)
 # ==============================================================================
+_log_handler = RotatingFileHandler(
+    os.path.join(RUNTIME_DIR, "bot_runtime.log"),
+    maxBytes=5 * 1024 * 1024,  # 5 MB per file
+    backupCount=3,             # Keep up to 3 rotated backups (20 MB total cap)
+    encoding="utf-8",
+)
 logging.basicConfig(
-    filename=os.path.join(RUNTIME_DIR, "bot_runtime.log"),
+    handlers=[_log_handler],
     level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
@@ -86,7 +95,7 @@ cloud_fallback = submind.CloudFallbackClient(
     api_key=os.getenv("GEMINI_API_KEY", ""),
     base_url=os.getenv(
         "GEMINI_BASE_URL",
-        "https://googleapis.com",
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
     ),
     model=os.getenv("GEMINI_FALLBACK_MODEL", "gemma-4-26b-a4b-it"),
     reasoning_effort=os.getenv("GEMINI_REASONING_EFFORT", "minimal"),
@@ -180,6 +189,23 @@ def get_amber_shed_level() -> int:
     return int(data.get("shed_level", 0))
 
 
+def _ddgs_search_adapter(query: str, max_results: int = 3) -> list[dict]:
+    """Wraps DDGS so cloud_router gets clean dicts or an empty list on error."""
+    try:
+        from ddgs import DDGS
+
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, max_results=max_results))
+    except Exception:
+        return []
+
+
+def _is_submind_ready() -> bool:
+    """Reads only the local offloader/pause state (never calls cloud)."""
+    offload_notice = hardware.get_gaming_offload_notice(OFFLOADER_STATE_FILE)
+    return not (bool(offload_notice) or game_paused)
+
+
 # ==============================================================================
 # 3. GENERATION, TRANSMIT & AUDIO HELPERS
 # ==============================================================================
@@ -211,11 +237,15 @@ def get_help_manifest() -> discord.Embed:
     )
 
     embed.add_field(
-        name="🧠 Neural & Archive",
+        name="🧠 Neural, Search & Bridge",
         value=(
+            "`!mode [BROWSER_CLOUD|LOCAL_STATIC]` — View or switch primary routing\n"
+            "`!local <prompt>` — Air-gapped `localhost:1234` only *(fail-closed)*\n"
+            "`!search <query>` — Query rewrite + `DDGS` + buffered tab synthesis\n"
             "`!clear` — Wipe short-term conversation memory\n"
-            "`!search <query>` — Force a live DuckDuckGo web search\n"
-            "`!transmit` — Generate a lore transmission / broadcast"
+            "`!transmit` — Generate a lore transmission / archive broadcast\n"
+            "*Firefox bookmarklet:* Queues highlighted page text into the next turn\n"
+            "*Image upload (`PNG`/`JPEG`/`WEBP`, `<8MB`):* Routes to cloud vision"
         ),
         inline=False,
     )
@@ -281,6 +311,9 @@ def generate_hybrid_transmission() -> tuple[str, str]:
         )
         if cloud_fragment:
             return cloud_fragment, "CLOUD_RELAY"
+        return _pick_unique_fallback()
+
+    if cloud_router.get_primary_mode() == "BROWSER_CLOUD":
         return _pick_unique_fallback()
 
     for attempt in range(2):
@@ -386,6 +419,8 @@ def ask_static(
     Returns (assistant_reply, formatted_user_entry_text) so telemetry tags are built once.
     """
     global relaxed_mode
+    if cloud_router.get_primary_mode() == "BROWSER_CLOUD":
+        raise RuntimeError("LOCAL_MODE_BYPASSED_BROWSER_CLOUD")
     vram = (
         vram_snapshot
         if vram_snapshot is not None
@@ -556,7 +591,7 @@ async def system_monitor():
     elif not should_pause and game_paused:
         game_paused = False
         print(f"GPU demand cleared ({vram_pct}% GPU VRAM) — AI Bot resumed.")
-        if pending_cycle_end and channel:
+        if pending_cycle_end and channel and cloud_router.get_primary_mode() != "BROWSER_CLOUD":
             pending_cycle_end = False
             async with llm_lock:
                 # Pass ONLY [chat_history[0]] so daytime history doesn't muddle the broadcast
@@ -572,7 +607,7 @@ async def system_monitor():
         sent_end_today = True
         if game_paused:
             pending_cycle_end = True
-        elif channel:
+        elif channel and cloud_router.get_primary_mode() != "BROWSER_CLOUD":
             async with llm_lock:
                 # Stateless single-turn call isolated from chat_history
                 reply, _ = await asyncio.to_thread(
@@ -618,6 +653,9 @@ async def system_monitor():
 async def on_ready():
     global startup_sent, game_paused
     print(f"AI Bot connected to Discord as {client.user}")
+    if not getattr(client, "_bridge_started", False):
+        browser_bridge.start_bridge_thread()
+        client._bridge_started = True
     if not system_monitor.is_running():
         system_monitor.start()
 
@@ -652,13 +690,14 @@ async def on_ready():
                     "[COLD-START FALLBACK] LM Studio still warming up"
                     f" ({e}) — sending direct greeting."
                 )
+            if cloud_router.get_primary_mode() == "BROWSER_CLOUD":
                 fallback_msg = (
-                    f"⚡ **Systems Online, {USER_TITLE}.** Neural core is warming up in"
-                    " the background.\n"
+                    f"⚡ **Systems Online, {USER_TITLE}.** Active mode: `BROWSER_CLOUD`.\n"
                     f"🕒 **Local Time:** {current_time_str}\n"
                     f"🌤️ **Weather ({DEFAULT_LOCATION}):** {weather_info}"
                 )
                 await channel.send(fallback_msg[:1950])
+                return
 
 @client.event
 async def on_error(event, *args, **kwargs):
@@ -673,6 +712,29 @@ async def on_message(message):
         return
 
     cmd = message.content.strip().lower()
+    if message.attachments:
+        att = message.attachments[0]
+        content_type = (att.content_type or "").split(";")[0].strip().lower()
+        if content_type in cloud_router.ALLOWED_IMAGE_TYPES:
+            if att.size > cloud_router.MAX_IMAGE_BYTES:
+                mb = round(att.size / (1024 * 1024), 2)
+                await message.channel.send(
+                    f"`ERR_IMAGE_SIZE ({mb}MB; max 8MB)`"
+                )
+                return
+            async with message.channel.typing():
+                img_bytes = await att.read()
+                reply, err = await asyncio.to_thread(
+                    cloud_router.call_gemini_vision,
+                    img_bytes,
+                    content_type,
+                    message.content,
+                )
+            if err or not reply:
+                await message.channel.send(f"`{err or 'ERR_VISION_EMPTY'}`")
+                return
+            await message.channel.send(reply[:1900])
+            return
 
     if cmd == "!status":
         status_embed = await asyncio.to_thread(
@@ -738,7 +800,45 @@ async def on_message(message):
     if cmd == "!help":
         await message.channel.send(embed=get_help_manifest())
         return
+    raw_msg = message.content.strip()
 
+    if cmd == "!mode" or cmd.startswith("!mode "):
+        new_mode = raw_msg[5:].strip()
+        if not new_mode:
+            active = cloud_router.get_primary_mode()
+            await message.channel.send(
+                f"ACTIVE_MODE: `{active}` (valid: `BROWSER_CLOUD`, `LOCAL_STATIC`)"
+            )
+            return
+        ok, status = cloud_router.set_primary_mode(new_mode)
+        prefix = "OK" if ok else "BLOCKED"
+        await message.channel.send(f"[{prefix}] `{status}`")
+        return
+
+    if cmd == "!local" or cmd.startswith("!local "):
+        local_prompt = raw_msg[6:].strip()
+        if not local_prompt:
+            await message.channel.send("Usage: `!local <prompt>`")
+            return
+        async with message.channel.typing():
+            reply, err = await asyncio.to_thread(
+                cloud_router.call_local_submind_strict,
+                local_prompt,
+                _is_submind_ready(),
+            )
+        if err or not reply:
+            await message.channel.send(f"`{err or 'ERR_LOCAL_EMPTY'}`")
+            return
+        await message.channel.send(reply[:1900])
+        return
+
+    if cmd.startswith("!search "):
+        search_query = raw_msg[8:].strip()
+        if not search_query:
+            await message.channel.send("Usage: `!search <query>`")
+            return
+
+    # Local commands run before BROWSER_CLOUD intercepts normal chat turns
     if cmd == "!clear":
         async with llm_lock:
             chat_history[:] = [chat_history[0]]
@@ -760,6 +860,32 @@ async def on_message(message):
     if cmd in AUDIO_COMMANDS:
         track = AUDIO_COMMANDS[cmd]
         await play_easter_egg_audio(message, track["file"], track["label"])
+        return
+
+    # Single consolidated BROWSER_CLOUD dispatch (keeps tab_ctx support)
+    if cloud_router.get_primary_mode() == "BROWSER_CLOUD":
+        async with message.channel.typing():
+            try:
+                tab_ctx = browser_bridge.consume_tab_context()
+                result = await asyncio.to_thread(
+                    cloud_router.dispatch_message,
+                    raw_msg,
+                    _ddgs_search_adapter,
+                    _is_submind_ready(),
+                    tab_ctx,
+                )
+                reply, err = (
+                    result
+                    if isinstance(result, tuple) and len(result) == 2
+                    else (None, f"ERR_BAD_ROUTER_RETURN ({type(result).__name__})")
+                )
+            except Exception as exc:
+                reply, err = None, f"ERR_BROWSER_CLOUD ({type(exc).__name__}: {exc})"
+        if err and not reply:
+            await message.channel.send(f"`{err}`"[:1900])
+            return
+        header = f"`[{err}]`\n" if err else ""
+        await message.channel.send((header + (reply or ""))[:1900])
         return
 
     offload_reply = hardware.get_gaming_offload_notice(OFFLOADER_STATE_FILE)

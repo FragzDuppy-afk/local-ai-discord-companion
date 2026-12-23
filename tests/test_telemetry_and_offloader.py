@@ -64,13 +64,17 @@ class TestOffloaderRules(unittest.TestCase):
 class TestOverseerTelemetry(unittest.TestCase):
 
   def test_pdh_vram_fallback_parses_and_sums_processes(self):
-    fake_pdh_json = """[
-      {"InstanceName": "pid_1001_luid_0x00000000_0x0000d123_phys_0", "CookedValue": 2147483648},
-      {"InstanceName": "pid_1001_luid_0x00000000_0x0000d123_phys_0_part2", "CookedValue": 1073741824},
-      {"InstanceName": "pid_2002_luid_0x00000000_0x0000d123_phys_0", "CookedValue": 524288000}
-    ]"""
+    fake_typeperf_csv = "\n".join([
+        (
+            '"(PDH-CSV 4.0) (CST)(360)",'
+            '"\\\\PC\\GPU Process Memory(pid_1001_luid_0x00000000_0x0000d123_phys_0)\\Dedicated Usage",'
+            '"\\\\PC\\GPU Process Memory(pid_1001_luid_0x00000000_0x0000d123_phys_0_part2)\\Dedicated Usage",'
+            '"\\\\PC\\GPU Process Memory(pid_2002_luid_0x00000000_0x0000d123_phys_0)\\Dedicated Usage"'
+        ),
+        '"12/23/2026 00:16:00.000","2147483648.000000","1073741824.000000","524288000.000000"',
+    ])
 
-    mock_proc_result = MagicMock(returncode=0, stdout=fake_pdh_json)
+    mock_proc_result = MagicMock(returncode=0, stdout=fake_typeperf_csv)
 
     def fake_psutil_process(pid):
       proc = MagicMock()

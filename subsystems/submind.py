@@ -245,7 +245,7 @@ class CloudFallbackClient:
     def __init__(
         self,
         api_key: str = "",
-        base_url: str = "https://googleapis.com",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/",
         model: str = "gemma-4-26b-a4b-it",
         reasoning_effort: str = "minimal",
     ):
@@ -267,39 +267,47 @@ class CloudFallbackClient:
         system_prompt: str,
         chat_history: list[dict],
         user_text: str | None = None,
-        vram_stats: dict | None = None,
+        vram_stats: dict | None = None,  # Kept in signature so AI_Bot.py callers stay compatible
         messages_override: list[dict] | None = None,
         max_tokens: int = 700,
         temperature: float = 0.7,
     ) -> str | None:
-        """Sends a fallback request to Gemini; returns None on error or if disabled."""
+        """Sends a scrubbed fallback request to Gemini; returns None on error or if disabled."""
         if not self.is_enabled:
             return None
 
+        # Import locally to avoid circular imports if module load order changes
+        import cloud_router
+
+        # Keep time and offload state only—never send GPU VRAM % or temperature off-box
         if user_text:
-            vram = vram_stats or {"percent": 0.0, "temp_c": None}
-            temp_c = vram.get("temp_c")
-            temp_str = f" | GPU Temp: {temp_c}°C" if temp_c is not None else ""
             now_str = datetime.now().strftime("%A, %I:%M %p")
-            user_text = (
-                f"[Current Time: {now_str} | VRAM: {vram['percent']}%{temp_str} | "
-                f"State: CLOUD_OFFLOAD] {user_text}"
-            )
+            user_text = f"[Current Time: {now_str} | State: CLOUD_OFFLOAD] {user_text}"
 
         if messages_override is not None:
-            payload_messages = messages_override
+            raw_messages = list(messages_override)
         else:
             recent_turns = chat_history[-10:] if len(chat_history) > 1 else []
-            payload_messages = [{"role": "system", "content": system_prompt}] + [
+            raw_messages = [{"role": "system", "content": system_prompt}] + [
                 m for m in recent_turns if m.get("role") != "system"
             ]
             if user_text:
-                last_msg = payload_messages[-1] if payload_messages else {}
+                last_msg = raw_messages[-1] if raw_messages else {}
                 if not (
                     last_msg.get("role") == "user"
                     and last_msg.get("content") == user_text
                 ):
-                    payload_messages.append({"role": "user", "content": user_text})
+                    raw_messages.append({"role": "user", "content": user_text})
+
+        # Scrub paths, private IPs, and .env secrets on every message before leaving the PC
+        payload_messages = []
+        for msg in raw_messages:
+            content = msg.get("content")
+            if isinstance(content, str):
+                safe_content, _ = cloud_router.scrub_outbound_text(content)
+                payload_messages.append({**msg, "content": safe_content})
+            else:
+                payload_messages.append(msg)
 
         request_kwargs = {
             "model": self.model,
@@ -324,4 +332,3 @@ class CloudFallbackClient:
         except Exception as e:
             print(f"[GEMINI FALLBACK WARN] Cloud request failed ({e}).")
             return None
-
